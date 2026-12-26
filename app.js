@@ -222,9 +222,16 @@
     }
     $('tone-toggle').setAttribute('aria-pressed', String(prefs.toneColor));
     $('simp-toggle').setAttribute('aria-pressed', String(prefs.simplified));
-    const title = current.song.title || '（無題）';
+    renderSongHeader();
+  }
+
+  function renderSongHeader() {
+    const { song } = current;
+    const title = song.title || '（無題）';
     $('song-title').textContent = prefs.simplified ? toSimplifiedChars([...title]).join('') : title;
     $('song-title').lang = $('lyrics').lang;
+    $('song-artist').textContent = [song.artist, song.album].filter(Boolean).join(' · ');
+    document.title = `${song.title} | 中国語KTV`;
   }
 
   function openSong(id) {
@@ -235,12 +242,10 @@
     }
     song.overrides = song.overrides || {};
     current = { song, lines: cleanLyrics(song.lyrics).map(analyzeLine), peek: new Set() };
-    $('song-artist').textContent = [song.artist, song.album].filter(Boolean).join(' · ');
     $('song-source').innerHTML =
       song.source === 'lrclib'
         ? '歌詞データ：<a href="https://lrclib.net/" target="_blank" rel="noopener">LRCLIB</a>'
         : '貼り付けた歌詞';
-    document.title = `${song.title} | 中国語KTV`;
     renderLyrics();
     window.scrollTo(0, 0);
   }
@@ -306,6 +311,114 @@
     renderLyrics();
   });
 
+  // ---------- 曲名と歌手名の逆転を直す ----------
+  // LRCLIB は有志の登録なので、曲名と歌手名が逆の曲や「曲名-歌手名」が片方の欄に入った曲がある。
+  // ほかの登録でその名前が曲名と歌手名のどちらに多く使われているかを数えて、正しい向きを推測する。
+  const nameKey = (t) => normalize(stripBrackets(t)) || normalize(t);
+  const CREDIT = /^\s*(?:作?曲|作?[词詞]|[编編]曲|演唱|歌手|原唱)\s*[:：]\s*/;
+
+  const nameRows = new Map(); // LRCLIB の id → { title, artist }（比較用にそろえた名前）
+  function addNameRows(items) {
+    for (const it of items) nameRows.set(it.id, { title: nameKey(it.trackName), artist: nameKey(it.artistName) });
+  }
+
+  // その名前が歌手名として使われた回数 − 曲名として使われた回数（自分自身の登録は数えない）
+  function artistLean(name, selfId) {
+    const key = nameKey(name);
+    if (!key) return 0;
+    const hit = (field) => (key.length > 1 ? field.includes(key) : field === key);
+    let lean = 0;
+    for (const [id, row] of nameRows) {
+      if (id !== selfId) lean += hit(row.artist) - hit(row.title);
+    }
+    return lean;
+  }
+
+  // 「A - B」の片方が name なら、もう片方を返す
+  function otherPart(text, name) {
+    const key = nameKey(name);
+    if (!key) return '';
+    for (const m of text.matchAll(/[-–—－]/g)) {
+      const left = text.slice(0, m.index).replace(/^\s*\d{1,3}[\s._]+/, '').trim();
+      const right = text.slice(m.index + 1).trim();
+      if (!nameKey(left) || !nameKey(right)) continue;
+      if (nameKey(left) === key) return right;
+      if (nameKey(right) === key) return left;
+    }
+    return '';
+  }
+
+  // 1つの欄に曲名と歌手名が両方入っているものを分ける（向きは fixNames で決める）
+  function splitNames(title, artist) {
+    if (nameKey(title) === nameKey(artist)) {
+      const m = title.match(/^(.+?)\s+[-–—－]\s+(.+)$/) || title.match(/^([^-–—－]+)[-–—－]([^-–—－]+)$/);
+      return m && nameKey(m[1]) && nameKey(m[2]) ? { title: m[2].trim(), artist: m[1].trim() } : { title, artist };
+    }
+    const fromTitle = otherPart(title, artist);
+    if (fromTitle) return { title: fromTitle, artist };
+    const fromArtist = otherPart(artist, title);
+    if (fromArtist) return { title, artist: fromArtist };
+    return { title, artist };
+  }
+
+  function fixNames(rawTitle, rawArtist, selfId) {
+    const credited = CREDIT.test(rawTitle || ''); // 「作曲：朴树」など。曲名ではない
+    const { title, artist } = splitNames((rawTitle || '').replace(CREDIT, ''), rawArtist || '');
+    if (credited) {
+      if (artistLean(title, selfId) > 0 && artistLean(artist, selfId) <= 0) return { title: artist, artist: title };
+      return { title: rawTitle, artist: rawArtist };
+    }
+    // 両方の名前がそろって「逆」を示すときだけ入れ替える
+    if (artistLean(title, selfId) > 0 && artistLean(artist, selfId) < 0) {
+      return { title: artist, artist: title.replace(/\s*[[【].*?[\]】]/g, '') || title };
+    }
+    return { title, artist };
+  }
+
+  // 手がかりが足りない名前を LRCLIB で調べる
+  const lookedUp = new Set();
+  async function lookUpName(name) {
+    const text = stripBrackets(name.replace(CREDIT, '')).trim() || name;
+    const key = nameKey(text);
+    if (!key || lookedUp.has(key)) return;
+    const rows = await fetchSearch(queryVariants(text)[0], 8000);
+    if (Array.isArray(rows)) addNameRows(rows);
+    lookedUp.add(key);
+  }
+
+  // 以前に保存した曲も、1曲につき一度だけ確かめて直す
+  let checkingSaved = false;
+  async function fixSavedNames() {
+    if (checkingSaved) return;
+    checkingSaved = true;
+    try {
+      for (const { id } of songs.filter((s) => s.source === 'lrclib' && !s.namesChecked)) {
+        const before = songs.find((s) => s.id === id);
+        if (!before) continue;
+        const split = splitNames(before.title || '', before.artist || '');
+        await lookUpName(split.title);
+        await lookUpName(split.artist);
+        const song = songs.find((s) => s.id === id); // 待っている間に消されたり開き直されたりする
+        if (!song) continue;
+        const fixed = fixNames(song.title, song.artist, Number(id.replace('lrclib:', '')));
+        const changed = fixed.title !== song.title || fixed.artist !== song.artist;
+        Object.assign(song, fixed, { namesChecked: true });
+        saveSongs();
+        if (!changed) continue;
+        if (current && current.song.id === id) {
+          Object.assign(current.song, fixed);
+          renderSongHeader();
+        } else if (!current) {
+          renderSaved();
+        }
+      }
+    } catch (e) {
+      /* 電波がないときなど。次に開いたときに続きから確かめる */
+    } finally {
+      checkingSaved = false;
+    }
+  }
+
   // ---------- 一覧 ----------
   const fmtDuration = (sec) => {
     if (!sec) return '';
@@ -360,10 +473,19 @@
   let results = [];
   let searchSeq = 0;
 
-  async function fetchSearch(q) {
-    const res = await fetch(`${LRCLIB_SEARCH}?q=${encodeURIComponent(q)}`, { headers: { Accept: 'application/json' } });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return res.json();
+  async function fetchSearch(q, timeoutMs) {
+    const abort = new AbortController();
+    const timer = timeoutMs && setTimeout(() => abort.abort(), timeoutMs);
+    try {
+      const res = await fetch(`${LRCLIB_SEARCH}?q=${encodeURIComponent(q)}`, {
+        headers: { Accept: 'application/json' },
+        signal: abort.signal,
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return await res.json();
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async function search(title, artist) {
@@ -379,6 +501,7 @@
     const merged = [];
     for (const r of settled) {
       if (r.status !== 'fulfilled' || !Array.isArray(r.value)) continue;
+      addNameRows(r.value);
       for (const item of r.value) {
         if (seen.has(item.id)) continue;
         seen.add(item.id);
@@ -386,11 +509,28 @@
         merged.push(item);
       }
     }
+    const applyNames = () => merged.forEach((item) => {
+      const fixed = fixNames(item.trackName, item.artistName, item.id);
+      item._title = fixed.title;
+      item._artist = fixed.artist;
+    });
+    applyNames();
+    // 歌手名の欄に探している曲名が残っているものは、もう片方が歌手名かどうかを調べてから決め直す
+    const doubtful = merged.filter((item) => nameKey(item._artist) === qTitle && nameKey(item._title) !== qTitle
+      && artistLean(item._artist, item.id) <= 0);
+    const names = [...new Set(doubtful.map((item) => item._title))].slice(0, 3);
+    if (names.length) {
+      await Promise.allSettled(names.map(lookUpName));
+      applyNames();
+    }
+
     const score = (item) => {
-      const t = normalize(stripBrackets(item.trackName)) || normalize(item.trackName);
+      const t = nameKey(item._title);
       let s = t === qTitle ? 100 : t.startsWith(qTitle) ? 60 : t.includes(qTitle) ? 40 : 0;
-      if (qArtist && normalize(item.artistName).includes(qArtist)) s += 30;
+      if (qArtist && normalize(item._artist).includes(qArtist)) s += 30;
       if (item.syncedLyrics) s += 2;
+      // 同じ歌詞なら、もともと正しく登録されているほうを残す
+      if (item._title !== item.trackName || item._artist !== item.artistName) s -= 3;
       return s;
     };
     merged.forEach((item, idx) => {
@@ -403,7 +543,7 @@
     const dedup = new Set();
     return merged.filter((item) => {
       const lyr = item.plainLyrics || item.syncedLyrics;
-      const key = `${normalize(item.artistName)}|${normalize(cleanLyrics(lyr).join('')).slice(0, 40)}`;
+      const key = `${normalize(item._artist)}|${normalize(cleanLyrics(lyr).join('')).slice(0, 40)}`;
       if (dedup.has(key)) return false;
       dedup.add(key);
       return true;
@@ -424,9 +564,9 @@
     $('result-list').innerHTML = results
       .map((r, idx) =>
         songItemHtml({
-          title: r.trackName,
-          artist: r.artistName,
-          meta: [r.albumName && r.albumName !== r.trackName ? r.albumName : '', fmtDuration(r.duration)].filter(Boolean).join(' · '),
+          title: r._title,
+          artist: r._artist,
+          meta: [r.albumName && r.albumName !== r._title ? r.albumName : '', fmtDuration(r.duration)].filter(Boolean).join(' · '),
           preview: firstLine(r.plainLyrics || r.syncedLyrics),
           attrs: `data-idx="${idx}"`,
         }),
@@ -485,8 +625,8 @@
     const id = `lrclib:${r.id}`;
     upsertSong({
       id,
-      title: r.trackName,
-      artist: r.artistName,
+      title: r._title,
+      artist: r._artist,
       album: r.albumName || '',
       lyrics: r.plainLyrics || r.syncedLyrics,
       source: 'lrclib',
@@ -542,6 +682,7 @@
       current = null;
       renderSaved();
       keepAwake(false);
+      fixSavedNames();
     }
   }
   window.addEventListener('hashchange', route);
