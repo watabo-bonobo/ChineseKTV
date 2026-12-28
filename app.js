@@ -85,7 +85,7 @@
   }
 
   // ---------- 歌詞の解析 ----------
-  const LRC_TAG = /\[(?:\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?|[a-z]+:[^\]]*)\]/gi;
+  const LRC_TAG = /\[(?:\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?|[a-z]+:[^\]]*)\]|<\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?>/gi;
 
   function cleanLyrics(text) {
     const lines = (text || '').replace(/\r\n?/g, '\n').split('\n').map((l) => l.replace(LRC_TAG, '').trimEnd());
@@ -796,6 +796,118 @@
     }
   });
 
+  // ---------- 同じ曲を1つにまとめる ----------
+  // LRCLIB には同じ曲が何度も登録されていて、サビの繰り返しを省いた歌詞や途中までの歌詞も混ざっている。
+  // 歌詞の中身が重なるものを同じ曲とみなし、いちばん最後まで書かれている歌詞だけを残す。
+  // 別の歌手のカバーは別の曲として残す。
+  const HAN = /\p{Script=Han}/gu;
+  const CREDIT_LINE = /^\s*(?:作?曲|作?[词詞]|[编編]曲|演唱|歌手|原唱|[制製]作人|[监監][制製]|[词詞]曲)[^:：]{0,6}[:：]/;
+  const FULL_ENOUGH = 0.97; // 書き起こしの細かな違い（1行くらい）は同じ長さとみなす
+  const SAME_RECORDING_SEC = 2;
+
+  function lyricProfile(item) {
+    const lines = cleanLyrics(item.plainLyrics || item.syncedLyrics).filter((l) => l.trim() && !CREDIT_LINE.test(l));
+    // 合いの手の (…) は、書く人と書かない人がいるので数えない
+    const text = normalize(stripBrackets(lines.join('\n'))) || normalize(lines.join(''));
+    const han = text.match(HAN) || [];
+    const chars = han.length >= 50 ? han : [...text];
+    const pairs = new Set();
+    for (let i = 0; i + 1 < chars.length; i++) pairs.add(chars[i] + chars[i + 1]);
+    // ピンインや英訳の行が混ざった歌詞は、ほかにあれば選ばない
+    const foreign = lines.filter((l) => /\p{L}/u.test(l) && !l.match(HAN)).length;
+    const mixed = han.length >= 50 && foreign > lines.length * 0.3;
+    return { text, pairs, length: chars.length * (mixed ? 0.9 : 1) };
+  }
+
+  // 短いほうの歌詞が、長いほうにほとんど含まれているか
+  function sameLyrics(a, b) {
+    if (a.text === b.text) return true;
+    const [small, large] = a.pairs.size <= b.pairs.size ? [a.pairs, b.pairs] : [b.pairs, a.pairs];
+    if (small.size < 12) return false;
+    let shared = 0;
+    for (const p of small) if (large.has(p)) shared++;
+    return shared / small.size >= 0.7;
+  }
+
+  function sameArtist(a, b) {
+    if (a === b) return true;
+    if (Math.min(a.length, b.length) >= 2 && (a.includes(b) || b.includes(a))) return true;
+    const [x, y] = [[...a], [...b]];
+    // 姓と名の順だけが違うローマ字（Faye Wong / Wong, Faye）
+    if (x.length >= 5 && x.length === y.length && x.slice().sort().join('') === y.slice().sort().join('')) return true;
+    // 1文字だけの誤字（周华健 / 周华建）
+    return x.length >= 3 && x.length === y.length && x.filter((c, i) => c !== y[i]).length === 1;
+  }
+
+  // 同じ歌詞の登録を歌手ごとに分ける
+  function splitByArtist(items, qTitle) {
+    const groups = [];
+    const unclear = []; // 漢字の歌手名がないもの（Jay Chou、文字化け、歌手名の欄に曲名など）
+    const put = (list, item) => {
+      const g = list.find((members) => members.some((m) => sameArtist(m._artistKey, item._artistKey)));
+      if (g) g.push(item);
+      else list.push([item]);
+    };
+    for (const item of items) {
+      item._artistKey = nameKey(item._artist);
+      const known = item._artistKey.match(HAN) && item._artistKey !== qTitle;
+      put(known ? groups : unclear, item);
+    }
+    // 漢字名のない歌手は、録音の長さがいちばんよく合う歌手と同じ人とみなす
+    const named = groups.slice();
+    const near = (x, list) => list.some((y) => Math.abs(x.duration - y.duration) <= SAME_RECORDING_SEC);
+    for (const members of unclear) {
+      const matches = (g) => members.filter((m) => near(m, g)).length;
+      const support = (g) => g.filter((x) => near(x, members)).length;
+      const best = named.slice().sort((g, h) => matches(h) - matches(g) || support(h) - support(g))[0];
+      const nameless = !members[0]._artistKey || members[0]._artistKey === qTitle;
+      if (best && (matches(best) >= members.length / 2 || nameless)) best.push(...members);
+      else groups.push(members);
+    }
+    return groups;
+  }
+
+  // まとめた中から、表示する1件を選ぶ
+  function pickFullest(members, qTitle) {
+    members.sort((x, y) => y._score - x._score || x._idx - y._idx);
+    const longest = Math.max(...members.map((m) => m._lyric.length));
+    // 同じくらいなら、時間情報つきで、曲の長さがほかの登録とよく合うもの
+    const agreeing = (m) => members.filter((x) => Math.abs(x.duration - m.duration) <= SAME_RECORDING_SEC).length;
+    const best = members.filter((m) => m._lyric.length >= longest * FULL_ENOUGH)
+      .sort((x, y) => !!y.syncedLyrics - !!x.syncedLyrics || agreeing(y) - agreeing(x))[0];
+
+    // 曲名と歌手名は、歌詞を選んだ登録ではなく、いちばんきちんとした登録のものを使う
+    const count = (m) => members.filter((x) => x._artistKey === m._artistKey).length;
+    const known = members.filter((m) => m._artistKey.match(HAN) && m._artistKey !== qTitle);
+    const artist = (known.length ? known : members).slice().sort((x, y) => count(y) - count(x))[0];
+    // 漢字名とまとめたローマ字名は、別人だったときにも気づけるよう一覧に添える
+    const roman = members.filter((m) => /^[\x20-\x7e]*[a-z]{3}[\x20-\x7e]*$/i.test(m._artist) && !normalize(artist._artist).includes(m._artistKey))
+      .sort((x, y) => count(y) - count(x))[0];
+    const topTitles = members.filter((m) => m._titleScore === Math.max(...members.map((x) => x._titleScore)));
+    const title = topTitles.slice().sort((x, y) => x._title.length - y._title.length)[0];
+    return Object.assign(best, {
+      _title: title._title,
+      _artist: artist._artist,
+      _roman: known.length && roman ? roman._artist : '',
+      _score: members[0]._score,
+      _idx: members[0]._idx,
+    });
+  }
+
+  function mergeSameSongs(items, qTitle) {
+    const songsFound = [];
+    for (const item of items) {
+      item._lyric = lyricProfile(item);
+      const g = songsFound.find((members) => members.some((m) => sameLyrics(m._lyric, item._lyric)));
+      if (g) g.push(item);
+      else songsFound.push([item]);
+    }
+    return songsFound
+      .flatMap((members) => splitByArtist(members, qTitle))
+      .map((members) => pickFullest(members, qTitle))
+      .sort((x, y) => y._score - x._score || x._idx - y._idx);
+  }
+
   // ---------- 検索 ----------
   let results = [];
   let searchSeq = 0;
@@ -835,6 +947,7 @@
         if (seen.has(item.id)) continue;
         seen.add(item.id);
         if (item.instrumental || !(item.plainLyrics || item.syncedLyrics)) continue;
+        if (/(?:&#x?[\da-f]+;\s*){4}/i.test(item.plainLyrics || '')) continue; // 文字が壊れている歌詞
         merged.push(item);
       }
     }
@@ -853,9 +966,12 @@
       applyNames();
     }
 
-    const score = (item) => {
+    const titleScore = (item) => {
       const t = nameKey(item._title);
-      let s = t === qTitle ? 100 : t.startsWith(qTitle) ? 60 : t.includes(qTitle) ? 40 : 0;
+      return t === qTitle ? 100 : t.startsWith(qTitle) ? 60 : t.includes(qTitle) ? 40 : 0;
+    };
+    const score = (item) => {
+      let s = item._titleScore;
       if (qArtist && normalize(item._artist).includes(qArtist)) s += 30;
       if (item.syncedLyrics) s += 2;
       // 同じ歌詞なら、もともと正しく登録されているほうを残す
@@ -863,20 +979,13 @@
       return s;
     };
     merged.forEach((item, idx) => {
+      item._titleScore = titleScore(item);
       item._score = score(item);
       item._idx = idx;
     });
     merged.sort((x, y) => y._score - x._score || x._idx - y._idx);
 
-    // 同じ歌手の同じ歌詞（繁体字版・簡体字版など）は1つにまとめる
-    const dedup = new Set();
-    return merged.filter((item) => {
-      const lyr = item.plainLyrics || item.syncedLyrics;
-      const key = `${normalize(item._artist)}|${normalize(cleanLyrics(lyr).join('')).slice(0, 40)}`;
-      if (dedup.has(key)) return false;
-      dedup.add(key);
-      return true;
-    }).slice(0, 30);
+    return mergeSameSongs(merged, qTitle).slice(0, 30);
   }
 
   function renderResults(state, message) {
@@ -895,7 +1004,7 @@
         songItemHtml({
           title: r._title,
           artist: r._artist,
-          meta: [r.albumName && r.albumName !== r._title ? r.albumName : '', fmtDuration(r.duration)].filter(Boolean).join(' · '),
+          meta: [r._roman, r.albumName && r.albumName !== r._title ? r.albumName : '', fmtDuration(r.duration)].filter(Boolean).join(' · '),
           preview: firstLine(r.plainLyrics || r.syncedLyrics),
           attrs: `data-idx="${idx}"`,
         }),
@@ -921,7 +1030,7 @@
       if (!results.length) {
         renderResults('done', `${searchedAs}見つかりませんでした。曲名の表記を変えるか、歌手名を入れて試してください。`);
       } else {
-        renderResults('done', `${searchedAs}${results.length}件見つかりました。歌詞の1行目を見て選んでください。`);
+        renderResults('done', `${searchedAs}${results.length}曲見つかりました。歌詞の1行目を見て選んでください。`);
       }
     } catch (err) {
       if (seq !== searchSeq) return;
