@@ -91,9 +91,23 @@
       <button type="button" id="tone-toggle" class="tool toggle" aria-pressed="false">声調色</button>
       <button type="button" id="simp-toggle" class="tool toggle" aria-pressed="false">簡体字</button>
     </div>
+    <button type="button" id="karaoke-btn" class="btn primary karaoke-btn">カラオケモード</button>
+    <p id="karaoke-msg" class="note" role="status"></p>
     <article id="lyrics" class="lyrics"></article>
     <p id="lyrics-hint" class="hint">読みが違う字はタップすると切り替わります（多音字）</p>
     <p id="song-source" class="app-footer"></p>
+    <section id="karaoke" class="karaoke" aria-label="カラオケモード" hidden>
+      <div class="k-row">
+        <p id="k-status" class="k-status"></p>
+        <button type="button" id="k-pause" class="tool">一時停止</button>
+        <button type="button" id="k-exit" class="tool">終了</button>
+      </div>
+      <div class="k-row">
+        <button type="button" id="k-slower" class="tool k-nudge" aria-label="歌詞を0.5秒遅らせる">遅らせる</button>
+        <button type="button" id="k-tap" class="btn primary k-tap"></button>
+        <button type="button" id="k-faster" class="tool k-nudge" aria-label="歌詞を0.5秒早める">早める</button>
+      </div>
+    </section>
   </main>
 
   <script src="vendor/pinyin-pro.js"></script>
