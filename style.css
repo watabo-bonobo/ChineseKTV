@@ -390,3 +390,65 @@ input:focus, textarea:focus { border-color: var(--accent); background: var(--sur
   font-size: 0.8rem;
   color: var(--muted);
 }
+
+/* ---------- カラオケモード ---------- */
+.karaoke-btn { margin-top: 8px; }
+.karaoke {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 3;
+  display: grid;
+  gap: 10px;
+  padding: 10px max(16px, env(safe-area-inset-right)) calc(12px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+  background: var(--surface);
+  border-top: 1px solid var(--line);
+}
+.k-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  max-width: 648px;
+  margin: 0 auto;
+}
+.k-status {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: 0.9rem;
+  line-height: 1.35;
+  min-height: 2.7em; /* 文が2行になっても、ボタンの位置が動かないように */
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.k-status b {
+  margin: 0 0.2em;
+  font-size: 1.9rem;
+  line-height: 1;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+.karaoke .tool { flex: none; height: 44px; }
+.karaoke .tool:disabled { opacity: 0.4; }
+.k-tap { flex: 1; min-width: 0; min-height: 56px; padding: 8px; touch-action: manipulation; }
+.k-nudge { padding: 0 10px; touch-action: manipulation; }
+
+/* 最後の行も画面の中ほどまで上げられるように、下に余白を取る */
+.k-on { padding-bottom: 60vh; }
+.k-on .line[data-l] {
+  margin-left: -8px;
+  margin-right: -8px;
+  padding: 0.12em 8px 0;
+  margin-bottom: 0.58em;
+  border-radius: 12px;
+  cursor: pointer;
+  transition: opacity 0.2s, background-color 0.2s;
+}
+.k-playing .line[data-l] { opacity: 0.5; }
+.k-playing .line.k-now, .k-playing .line.k-next { opacity: 1; }
+.k-on .line.k-now { background: var(--accent-soft); }
+.k-on .line.k-now .hz { color: var(--accent); }
+.k-on .line.k-next { outline: 2px dashed var(--accent); outline-offset: -1px; }

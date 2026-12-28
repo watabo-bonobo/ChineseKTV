@@ -3,6 +3,7 @@
 
   const { pinyin } = window.pinyinPro;
   const LRCLIB_SEARCH = 'https://lrclib.net/api/search';
+  const LRCLIB_GET = 'https://lrclib.net/api/get';
   const MAX_SAVED = 200;
 
   // ---------- 漢字の変換表 ----------
@@ -78,6 +79,7 @@
   function upsertSong(song) {
     const old = songs.find((s) => s.id === song.id);
     if (old && !song.overrides) song.overrides = old.overrides;
+    if (old && !song.synced && old.synced) song.synced = old.synced;
     songs = [song, ...songs.filter((s) => s.id !== song.id)].slice(0, MAX_SAVED);
     saveSongs();
   }
@@ -91,6 +93,81 @@
     while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
     // 空行が続くときは 1 行にまとめる
     return lines.filter((l, i) => l.trim() || (i > 0 && lines[i - 1].trim()));
+  }
+
+  // ---------- 歌詞の時間情報（カラオケモード用） ----------
+  const TIME_TAG = /\[(\d{1,3}):(\d{1,2}(?:[.:]\d{1,3})?)\]/g;
+
+  // 「[01:23.45] 歌詞」の形を { t: 秒, text } の並びにする。text が空の行は「ここで歌が途切れる」の印
+  function parseSynced(lrc) {
+    const entries = [];
+    for (const raw of (lrc || '').split(/\r\n?|\n/)) {
+      const times = [...raw.matchAll(TIME_TAG)].map((m) => Number(m[1]) * 60 + Number(m[2].replace(':', '.')));
+      const text = raw.replace(LRC_TAG, '').replace(/<\d+:[\d.:]+>/g, '').trim();
+      for (const t of times) entries.push({ t, text });
+    }
+    return entries.sort((a, b) => a.t - b.t);
+  }
+
+  // 表示する行と時間情報の行が、順番も中身も同じか（繁体字・簡体字や空白の違いは無視）
+  function sameLines(texts, entries) {
+    return texts.length === entries.length && texts.every((t, i) => normalize(t) === normalize(entries[i].text));
+  }
+
+  const syncedOf = (song) => song.synced || (song.lyrics.match(TIME_TAG) ? song.lyrics : '');
+
+  // 曲名だけの行や「作词：…」の行。歌わないので、歌い出しの行には選ばない
+  const NOT_SUNG = /^(?:作?曲|作?[词詞]|填[词詞]|[编編]曲|演唱|歌手|原唱|[制製監监]作?人?|混音|[录錄]音|和[声聲音]|吉他)[^:：]{0,10}[:：]/;
+  function firstSungCue(cues, lines, song) {
+    const title = normalize(song.title);
+    const isHeading = (text) => title && normalize(text).replace(title, '').replace(normalize(song.artist), '') === '';
+    let i = 0;
+    while (i < cues.length - 1) {
+      const text = lines[cues[i].lines[0]].trim();
+      if (!NOT_SUNG.test(text) && !(isHeading(text) && cues[i + 1].t - cues[i].t > 8)) return i;
+      i++;
+    }
+    return 0;
+  }
+
+  // 表示する行（文字列）と、歌うタイミング（cue）を作る。
+  // cue = { t: 歌い出し, end: 歌い終わり, rest: 次の歌い出しまで間奏があるか, lines: 光らせる行番号 }
+  const REST_MIN = 5; // これより長く空いたら間奏としてカウントダウンする（秒）
+  const SYNCED_ENOUGH = 0.6; // 時間情報の付いた歌詞がこれより短ければ、途中で欠けているとみなして使わない
+  function buildKaraoke(song) {
+    const plain = cleanLyrics(song.lyrics);
+    const entries = parseSynced(syncedOf(song));
+    const sung = entries.filter((e) => e.text);
+    if (new Set(sung.map((e) => e.t)).size < 3) return null;
+    const amount = (texts) => normalize(texts.join('')).length;
+    const coverage = amount(sung.map((e) => e.text)) / Math.max(1, amount(plain));
+    if (coverage < SYNCED_ENOUGH) return null;
+
+    let lines = plain;
+    let sungLines = plain.map((_, l) => l).filter((l) => plain[l].trim());
+    if (!sameLines(sungLines.map((l) => plain[l]), sung)) {
+      // 時間情報の付いた歌詞と行の分け方などが違うときは、カラオケモードの間だけ時間情報のほうの行で表示する
+      lines = entries.map((e) => e.text).filter((t, i, all) => t || (i > 0 && all[i - 1]));
+      sungLines = lines.map((_, l) => l).filter((l) => lines[l]);
+    }
+
+    const cues = [];
+    sung.forEach((e, i) => {
+      const last = cues[cues.length - 1];
+      if (last && last.t === e.t) last.lines.push(sungLines[i]);
+      else cues.push({ t: e.t, lines: [sungLines[i]] });
+    });
+    // 歌い終わりの印がない間奏は、1文字あたりの長さから歌い終わりを見積もって見つける
+    const size = (c) => Math.max(1, normalize(lines[c.lines[0]]).length);
+    const paces = cues.slice(1).map((c, i) => (c.t - cues[i].t) / size(cues[i])).sort((a, b) => a - b);
+    const pace = paces[Math.floor(paces.length / 2)];
+    cues.forEach((c, i) => {
+      const next = cues[i + 1] ? cues[i + 1].t : Infinity;
+      const mark = entries.find((e) => !e.text && e.t > c.t && e.t < next);
+      c.end = mark ? mark.t : Math.min(next, c.t + Math.max(4, size(c) * pace * 1.6));
+      c.rest = next - c.end >= REST_MIN;
+    });
+    return { lines, cues, start: firstSungCue(cues, lines, song), partial: coverage < 0.9 };
   }
 
   function analyzeLine(text) {
@@ -131,7 +208,7 @@
   const isPunct = (s) => /^[\p{P}\p{S}]+$/u.test(s);
   const isOpening = (s) => /^[\p{Ps}\p{Pi}]/u.test(s);
 
-  let current = null; // { song, lines, peek }
+  let current = null; // { song, lines, cues, start, peek }
 
   function overrideKey(lineText, i) {
     return `${i}@${lineText}`;
@@ -223,6 +300,7 @@
     $('tone-toggle').setAttribute('aria-pressed', String(prefs.toneColor));
     $('simp-toggle').setAttribute('aria-pressed', String(prefs.simplified));
     renderSongHeader();
+    paintKaraoke();
   }
 
   function renderSongHeader() {
@@ -234,14 +312,22 @@
     document.title = `${song.title} | 中国語KTV`;
   }
 
+  // ふだんは歌詞の全文を、カラオケモードでは時間情報に合わせた行（timed）を表示する
+  function setCurrent(song, timed) {
+    const { lines, cues, start } = timed || { lines: cleanLyrics(song.lyrics), cues: [], start: 0 };
+    current = { song, lines: lines.map(analyzeLine), cues, start, peek: new Set() };
+  }
+
   function openSong(id) {
+    exitKaraoke();
+    karaokeMessage('');
     const song = songs.find((s) => s.id === id);
     if (!song) {
       location.replace('#/');
       return;
     }
     song.overrides = song.overrides || {};
-    current = { song, lines: cleanLyrics(song.lyrics).map(analyzeLine), peek: new Set() };
+    setCurrent(song);
     $('song-source').innerHTML =
       song.source === 'lrclib'
         ? '歌詞データ：<a href="https://lrclib.net/" target="_blank" rel="noopener">LRCLIB</a>'
@@ -251,6 +337,13 @@
   }
 
   $('lyrics').addEventListener('click', (e) => {
+    if (karaoke.on) {
+      // カラオケモード中は、タップした行に合わせ直す（読みは変えない）
+      const tapped = e.target.closest('.line[data-l]');
+      const i = tapped ? current.cues.findIndex((c) => c.lines.includes(Number(tapped.dataset.l))) : -1;
+      if (i >= 0) syncTo(i);
+      return;
+    }
     const u = e.target.closest('.u.zh');
     const lineEl = e.target.closest('.line');
     if (!u || !lineEl || !current) return;
@@ -310,6 +403,240 @@
     savePrefs();
     renderLyrics();
   });
+
+  // ---------- カラオケモード ----------
+  // 時計は「anchorAt（実際の時刻）に曲の anchorT 秒目だった」という形で持つ。
+  // 画面を離れて戻っても、ずれずに続きから表示できる。
+  const LEAD = 0.2; // 歌い出しより少しだけ早く光らせる（秒）
+  const karaoke = {
+    on: false, state: 'ready', // ready（歌い出し待ち） / playing / paused / done
+    anchorT: 0, anchorAt: 0, tapped: -1, timer: 0, shown: '', scrolledAt: 0,
+  };
+  const songNow = () =>
+    karaoke.anchorT + (karaoke.state === 'playing' ? (Date.now() - karaoke.anchorAt) / 1000 : 0);
+  function setClock(t) {
+    karaoke.anchorT = t;
+    karaoke.anchorAt = Date.now();
+  }
+
+  function karaokeMessage(text) {
+    if ($('karaoke-msg')) $('karaoke-msg').textContent = text;
+  }
+
+  // いま光らせる cue と、次に歌う cue
+  function karaokePosition() {
+    const { cues, start } = current;
+    if (karaoke.state === 'ready' || karaoke.state === 'done') return { now: -1, next: start, wait: 0 };
+    const t = songNow();
+    let i = -1;
+    while (i + 1 < cues.length && cues[i + 1].t <= t + LEAD) i++;
+    const next = i + 1 < cues.length ? i + 1 : -1;
+    const wait = next >= 0 ? cues[next].t - t : 0;
+    if (i >= 0 && !(cues[i].rest && t >= cues[i].end)) return { now: i, next, wait: 0 };
+    return { now: -1, next, wait };
+  }
+
+  function paintKaraoke() {
+    if (!karaoke.on || !current) return;
+    const { now, next, wait } = karaokePosition();
+    const { cues } = current;
+    const moving = karaoke.state === 'playing' || karaoke.state === 'paused';
+    const waiting = moving && now < 0 && next >= 0;
+
+    let status = '';
+    if (karaoke.state === 'ready') status = '印の付いた行の歌い出しでタップ';
+    else if (karaoke.state === 'done') status = 'おつかれさまでした！';
+    else if (karaoke.state === 'paused') status = '一時停止中';
+    else if (waiting) status = `歌い出しまで <b>${Math.max(1, Math.ceil(wait))}</b> 秒`;
+    else status = 'ずれたら、歌っている行をタップ';
+    if ($('k-status').innerHTML !== status) $('k-status').innerHTML = status;
+
+    $('k-tap').textContent = karaoke.state === 'ready' ? '歌い出しでスタート'
+      : karaoke.state === 'done' ? 'もう一度' : waiting ? '歌い出しでタップ' : '次の行へ';
+    $('k-tap').disabled = moving && next < 0;
+    $('k-pause').hidden = !moving;
+    $('k-pause').textContent = karaoke.state === 'paused' ? '再開' : '一時停止';
+    $('k-slower').disabled = $('k-faster').disabled = !moving;
+    $('lyrics').classList.toggle('k-playing', moving);
+
+    const nowLines = now >= 0 ? cues[now].lines : [];
+    const nextLines = now < 0 && next >= 0 && karaoke.state !== 'done' ? cues[next].lines : [];
+    for (const el of $('lyrics').querySelectorAll('.line[data-l]')) {
+      const l = Number(el.dataset.l);
+      el.classList.toggle('k-now', nowLines.includes(l));
+      el.classList.toggle('k-next', nextLines.includes(l));
+    }
+    const focus = nowLines.length ? nowLines[0] : nextLines.length ? nextLines[0] : -1;
+    const key = `${karaoke.state}:${focus}`;
+    if (focus >= 0 && key !== karaoke.shown) scrollToLine(focus);
+    karaoke.shown = key;
+  }
+
+  function scrollToLine(l) {
+    // 自分でスクロールして先の歌詞を見ている間は、画面を動かさない
+    if (Date.now() - karaoke.scrolledAt < 3000) return;
+    const el = $('lyrics').querySelector(`.line[data-l="${l}"]`);
+    if (!el) return;
+    const space = window.innerHeight - $('karaoke').offsetHeight;
+    const top = el.getBoundingClientRect().top + window.scrollY - space * 0.35;
+    const calm = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    window.scrollTo({ top: Math.max(0, top), behavior: calm ? 'auto' : 'smooth' });
+  }
+
+  function tickKaraoke() {
+    if (karaoke.state !== 'playing' || !current) return;
+    if (songNow() > current.cues[current.cues.length - 1].end + 2) karaoke.state = 'done';
+    paintKaraoke();
+  }
+
+  // cue i の歌い出しが「いま」だとして時計を合わせる
+  function syncTo(i) {
+    karaoke.state = 'playing';
+    karaoke.tapped = i;
+    karaoke.scrolledAt = 0;
+    setClock(current.cues[i].t);
+    paintKaraoke();
+  }
+
+  function enterKaraoke(timed) {
+    if (timed) setCurrent(current.song, timed);
+    karaoke.on = true;
+    karaoke.state = 'ready';
+    karaoke.shown = '';
+    karaoke.scrolledAt = 0;
+    if (timed) karaokeMessage(timed.partial ? '時間情報のある行だけを表示しています。「終了」で全文に戻ります。' : '');
+    $('karaoke').hidden = false;
+    $('karaoke-btn').hidden = true;
+    $('song').classList.add('k-on');
+    $('lyrics-hint').hidden = true;
+    clearInterval(karaoke.timer);
+    karaoke.timer = setInterval(tickKaraoke, 100);
+    renderLyrics();
+  }
+
+  function exitKaraoke() {
+    clearInterval(karaoke.timer);
+    karaoke.on = false;
+    if (!$('karaoke')) return;
+    $('karaoke').hidden = true;
+    $('karaoke-btn').hidden = false;
+    $('karaoke-btn').disabled = false;
+    $('song').classList.remove('k-on');
+    $('lyrics').classList.remove('k-playing');
+    $('lyrics-hint').hidden = false;
+    for (const el of $('lyrics').querySelectorAll('.k-now, .k-next')) el.classList.remove('k-now', 'k-next');
+  }
+
+  // 古い index.html と混ざったときは、カラオケモードだけ使えない状態にする
+  if ($('karaoke')) {
+    $('karaoke-btn').addEventListener('click', async () => {
+      const { song } = current;
+      let timed = buildKaraoke(song);
+      if (!timed) {
+        $('karaoke-btn').disabled = true;
+        karaokeMessage('歌うタイミングの情報を探しています…');
+        let found = false;
+        let failed = false;
+        try {
+          found = await findTimes(song);
+        } catch (e) {
+          failed = true;
+        }
+        if (!current || current.song.id !== song.id) return; // 待っている間に別の画面へ移った
+        $('karaoke-btn').disabled = false;
+        if (found) timed = buildKaraoke(current.song);
+        if (!timed) {
+          karaokeMessage(failed
+            ? '通信できませんでした。電波のよいところでもう一度押してください。'
+            : 'この曲には歌うタイミングの情報がないため、カラオケモードは使えません。');
+          return;
+        }
+      }
+      enterKaraoke(timed);
+    });
+    $('k-exit').addEventListener('click', () => {
+      exitKaraoke();
+      karaokeMessage('');
+      setCurrent(current.song);
+      renderLyrics();
+    });
+    $('k-tap').addEventListener('click', () => {
+      if (karaoke.state === 'done') {
+        enterKaraoke();
+        return;
+      }
+      const { cues } = current;
+      const { now, next } = karaokePosition();
+      // 自動で進んだ直後のタップは「いまの行の歌い出し」のつもりなので、もう1行進めない
+      const justMoved = now >= 0 && now !== karaoke.tapped && songNow() - cues[now].t < 1;
+      if (justMoved) syncTo(now);
+      else if (next >= 0) syncTo(next);
+    });
+    $('k-pause').addEventListener('click', () => {
+      setClock(songNow());
+      karaoke.state = karaoke.state === 'paused' ? 'playing' : 'paused';
+      paintKaraoke();
+    });
+    const nudge = (sec) => {
+      setClock(songNow() + sec);
+      paintKaraoke();
+    };
+    $('k-slower').addEventListener('click', () => nudge(-0.5));
+    $('k-faster').addEventListener('click', () => nudge(0.5));
+    for (const type of ['touchmove', 'wheel']) {
+      window.addEventListener(type, () => { karaoke.scrolledAt = Date.now(); }, { passive: true });
+    }
+  }
+
+  // 時間情報を LRCLIB から取る。見つかったら保存して true を返す
+  async function loadOwnTimes(id) {
+    const row = await fetchJson(`${LRCLIB_GET}/${id.replace('lrclib:', '')}`, 8000);
+    const song = songs.find((s) => s.id === id); // 待っている間に消されたり開き直されたりする
+    if (!song) return false;
+    song.synced = song.synced || (row && row.syncedLyrics) || '';
+    saveSongs();
+    return !!song.synced;
+  }
+
+  async function findTimes(song) {
+    if (song.source === 'lrclib' && song.synced === undefined && (await loadOwnTimes(song.id))) return true;
+    // この登録に時間情報がなければ、同じ歌詞のほかの登録から借りる
+    const texts = cleanLyrics(song.lyrics).filter((l) => l.trim());
+    const queries = new Set([`${song.title} ${song.artist}`, song.title].map((q) => queryVariants(q)[0]));
+    for (const q of queries) {
+      const rows = await fetchSearch(q, 8000);
+      const hit = rows.find((r) => r.syncedLyrics && sameLines(texts, parseSynced(r.syncedLyrics).filter((e) => e.text)));
+      const saved = songs.find((s) => s.id === song.id);
+      if (!hit || !saved) continue;
+      saved.synced = hit.syncedLyrics;
+      saveSongs();
+      return true;
+    }
+    return false;
+  }
+
+  // 以前に保存した曲には時間情報が入っていない。電波の弱い店でも使えるように、一度だけまとめて取っておく
+  let fillingTimes = false;
+  async function fillSavedTimes() {
+    if (fillingTimes) return;
+    fillingTimes = true;
+    try {
+      for (const { id } of songs.filter((s) => s.source === 'lrclib' && s.synced === undefined)) {
+        try {
+          await loadOwnTimes(id);
+        } catch (e) {
+          if (e.status !== 404) throw e;
+          const song = songs.find((s) => s.id === id); // LRCLIB から消えた登録
+          if (song) song.synced = '';
+          saveSongs();
+        }
+      }
+    } catch (e) {
+      /* 電波がないときなど。次に開いたときに続きから取る */
+    } finally {
+      fillingTimes = false;
+    }
+  }
 
   // ---------- 曲名と歌手名の逆転を直す ----------
   // LRCLIB は有志の登録なので、曲名と歌手名が逆の曲や「曲名-歌手名」が片方の欄に入った曲がある。
@@ -585,15 +912,17 @@
   let results = [];
   let searchSeq = 0;
 
-  async function fetchSearch(q, timeoutMs) {
+  const fetchSearch = (q, timeoutMs) => fetchJson(`${LRCLIB_SEARCH}?q=${encodeURIComponent(q)}`, timeoutMs);
+
+  async function fetchJson(url, timeoutMs) {
     const abort = new AbortController();
     const timer = timeoutMs && setTimeout(() => abort.abort(), timeoutMs);
     try {
-      const res = await fetch(`${LRCLIB_SEARCH}?q=${encodeURIComponent(q)}`, {
+      const res = await fetch(url, {
         headers: { Accept: 'application/json' },
         signal: abort.signal,
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
       return await res.json();
     } finally {
       clearTimeout(timer);
@@ -604,7 +933,7 @@
     const titleVariants = queryVariants(title);
     const artistVariants = artist ? queryVariants(artist) : [''];
     const queries = [...new Set(titleVariants.flatMap((t) => artistVariants.map((a) => `${t} ${a}`.trim())))];
-    const settled = await Promise.allSettled(queries.map(fetchSearch));
+    const settled = await Promise.allSettled(queries.map((q) => fetchSearch(q)));
     if (settled.every((r) => r.status === 'rejected')) throw settled[0].reason;
 
     const qTitle = normalize(title);
@@ -738,6 +1067,7 @@
       artist: r._artist,
       album: r.albumName || '',
       lyrics: r.plainLyrics || r.syncedLyrics,
+      synced: r.syncedLyrics || '',
       source: 'lrclib',
       savedAt: Date.now(),
     });
@@ -788,10 +1118,12 @@
       $('song').hidden = true;
       $('home').hidden = false;
       document.title = '中国語KTV';
+      exitKaraoke();
       current = null;
       renderSaved();
       keepAwake(false);
       fixSavedNames();
+      fillSavedTimes();
     }
   }
   window.addEventListener('hashchange', route);
